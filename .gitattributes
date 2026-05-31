@@ -1,0 +1,11 @@
+# Normalize line endings: LF in the repo, checked out natively.
+* text=auto eol=lf
+
+# Go source
+*.go text eol=lf
+
+# Binary assets — never touch line endings
+*.ico binary
+*.png binary
+*.syso binary
+*.exe binary

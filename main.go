@@ -4,11 +4,30 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"syscall"
+	"unsafe"
 
 	"github.com/lxn/walk"
 	. "github.com/lxn/walk/declarative"
 	"github.com/lxn/win"
 )
+
+// Dark theme colors.
+var (
+	colorBG   = walk.RGB(32, 32, 32)    // window / editor background
+	colorText = walk.RGB(220, 220, 220) // editor text
+)
+
+// darkBrush returns a shared solid brush for dark backgrounds, created lazily
+// once walk is initialized.
+var sharedDarkBrush *walk.SolidColorBrush
+
+func darkBrush() *walk.SolidColorBrush {
+	if sharedDarkBrush == nil {
+		sharedDarkBrush, _ = walk.NewSolidColorBrush(colorBG)
+	}
+	return sharedDarkBrush
+}
 
 // note holds the state for one open tab.
 type note struct {
@@ -24,9 +43,17 @@ var (
 )
 
 func main() {
+	// Opt the whole process into dark mode (dark scrollbars, context menus,
+	// tab strip). Must run before any window is created.
+	enableAppDarkMode()
+
 	if err := buildUI(); err != nil {
 		log.Fatal(err)
 	}
+
+	// Dark title bar (Windows 10 1809+ / Windows 11) + dark-themed controls.
+	enableDarkTitleBar(mw.Handle())
+	setDarkControlTheme(tabWidget.Handle())
 
 	// Start with one empty note.
 	if err := addNote("New Note", "", ""); err != nil {
@@ -38,11 +65,12 @@ func main() {
 
 func buildUI() error {
 	return MainWindow{
-		AssignTo: &mw,
-		Title:    "Notes App",
-		Icon:     appIcon(),
-		Size:     Size{Width: 800, Height: 600},
-		Layout:   VBox{MarginsZero: true},
+		AssignTo:   &mw,
+		Title:      "Notes App",
+		Icon:       appIcon(),
+		Size:       Size{Width: 800, Height: 600},
+		Background: SolidColorBrush{Color: colorBG},
+		Layout:     VBox{MarginsZero: true},
 		MenuItems: []MenuItem{
 			Menu{
 				Text: "&File",
@@ -82,11 +110,15 @@ func addNote(title, content, path string) error {
 	if err := page.SetLayout(walk.NewVBoxLayout()); err != nil {
 		return err
 	}
+	page.SetBackground(darkBrush())
 
 	edit, err := walk.NewTextEditWithStyle(page, win.WS_VSCROLL)
 	if err != nil {
 		return err
 	}
+	edit.SetBackground(darkBrush())
+	edit.SetTextColor(colorText)
+	setDarkControlTheme(edit.Handle()) // dark scrollbar
 	if err := edit.SetText(toCRLF(content)); err != nil {
 		return err
 	}
@@ -188,6 +220,48 @@ func closeActiveTab() {
 
 func showError(err error) {
 	walk.MsgBox(mw, "Error", err.Error(), walk.MsgBoxIconError)
+}
+
+// enableDarkTitleBar asks the desktop window manager to render the window's
+// title bar in dark mode. Uses DwmSetWindowAttribute with
+// DWMWA_USE_IMMERSIVE_DARK_MODE; the attribute id changed between Windows 10
+// builds (19 before 20H1, 20 after), so we try both. Failure is harmless.
+func enableDarkTitleBar(hwnd win.HWND) {
+	proc := syscall.NewLazyDLL("dwmapi.dll").NewProc("DwmSetWindowAttribute")
+	enabled := int32(1)
+	for _, attr := range []uintptr{20, 19} {
+		proc.Call(
+			uintptr(hwnd),
+			attr,
+			uintptr(unsafe.Pointer(&enabled)),
+			unsafe.Sizeof(enabled),
+		)
+	}
+	// Force the non-client area (title bar) to repaint so the change shows.
+	win.SetWindowPos(hwnd, 0, 0, 0, 0, 0,
+		win.SWP_NOMOVE|win.SWP_NOSIZE|win.SWP_NOZORDER|win.SWP_FRAMECHANGED)
+}
+
+// enableAppDarkMode opts the process into dark mode via the undocumented
+// uxtheme export SetPreferredAppMode (ordinal 135, Windows 10 1903+). This
+// gives dark scrollbars, context menus and themed common controls. Best-effort.
+func enableAppDarkMode() {
+	ux := syscall.NewLazyDLL("uxtheme.dll")
+	if p := ux.NewProc("#135"); p.Find() == nil {
+		const forceDark = 2
+		p.Call(uintptr(forceDark))
+	}
+	if p := ux.NewProc("#136"); p.Find() == nil { // FlushMenuThemes
+		p.Call()
+	}
+}
+
+// setDarkControlTheme applies the Explorer dark theme to a native control
+// (e.g. the tab strip and its scrollbars). Best-effort; failure is harmless.
+func setDarkControlTheme(hwnd win.HWND) {
+	proc := syscall.NewLazyDLL("uxtheme.dll").NewProc("SetWindowTheme")
+	name, _ := syscall.UTF16PtrFromString("DarkMode_Explorer")
+	proc.Call(uintptr(hwnd), uintptr(unsafe.Pointer(name)), 0)
 }
 
 // appIcon loads Icon.ico next to the executable, if present. A missing icon is

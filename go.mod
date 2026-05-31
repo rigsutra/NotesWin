@@ -1,4 +1,4 @@
-module notesapp
+module github.com/rigsutra/NotesWin
 
 go 1.24.3
 

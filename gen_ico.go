@@ -55,10 +55,10 @@ func main() {
 	ico.WriteByte(0)                                              // height (0 = 256)
 	ico.WriteByte(0)                                              // color count
 	ico.WriteByte(0)                                              // reserved
-	binary.Write(&ico, binary.LittleEndian, uint16(1))           // color planes
-	binary.Write(&ico, binary.LittleEndian, uint16(32))          // bits per pixel
+	binary.Write(&ico, binary.LittleEndian, uint16(1))            // color planes
+	binary.Write(&ico, binary.LittleEndian, uint16(32))           // bits per pixel
 	binary.Write(&ico, binary.LittleEndian, uint32(len(pngData))) // image size
-	binary.Write(&ico, binary.LittleEndian, uint32(22))          // offset (6 + 16)
+	binary.Write(&ico, binary.LittleEndian, uint32(22))           // offset (6 + 16)
 	ico.Write(pngData)
 
 	if err := os.WriteFile("Icon.ico", ico.Bytes(), 0o644); err != nil {
