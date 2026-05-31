@@ -1,90 +1,66 @@
 # Notes App
 
-A small multi-tab notes editor built with [Fyne](https://fyne.io/). Open, edit,
-and save text/markdown files across tabs, with a native OS file picker (with
-search) for opening files.
+A small, **native Windows** multi-tab notes editor built with
+[lxn/walk](https://github.com/lxn/walk). It uses the operating system's built-in
+controls, so the whole app is a single **~4.8 MB** executable with no runtime
+dependencies.
+
+> Previously this app was built with [Fyne](https://fyne.io/). Fyne bundles its
+> own GPU renderer, font engine, and image codecs, which made the binary ~50 MB
+> (≈24 MB stripped). To get under 10 MB it was rewritten on `walk`, which draws
+> with native Win32 widgets and bundles nothing — hence the ~10x size drop.
 
 ## Features
 
-- Multiple notes open at once in document tabs (`+` to add, close button to close)
-- **Open** uses the native Windows file dialog, so you can **search files by name**
-- **Save** / **Save As** with `Ctrl+S` shortcut and a toolbar
-- Word-wrapped, multiline editing
+- Multiple notes open at once in tabs (**Ctrl+N** new, **Ctrl+W** close tab)
+- **Open** (**Ctrl+O**) and **Save** / **Save As** (**Ctrl+S**) via the native
+  Windows file dialogs — which include a search box, so you can find files by name
+- Word-wrapped multiline editing with a scrollbar
+- Toolbar + File menu
 
 ## Requirements
 
-To build/package on Windows you need:
+| To...                     | You need                                                            |
+| ------------------------- | ------------------------------------------------------------------- |
+| **Run the built app**     | Just `Notes App.exe` (and `Icon.ico` beside it for the window icon). No install, no admin rights. |
+| **Build from source**     | Go 1.24+ and a C compiler (gcc/MinGW — `walk` uses cgo).            |
+| **Embed icon + manifest** | The `rsrc` tool: `go install github.com/akavel/rsrc@latest`         |
 
-- **Go** 1.24+ (`go version`)
-- **A C compiler (gcc)** — Fyne uses cgo for its OpenGL driver. MSYS2/MinGW gcc
-  works (`gcc --version`). Without it, builds fail with cgo errors.
-- **The `fyne` CLI** (only needed for packaging/installing, not for plain builds):
+## Build
 
-  ```powershell
-  go install fyne.io/fyne/v2/cmd/fyne@latest
-  ```
-
-  The tool installs to `$(go env GOPATH)\bin` — make sure that's on your `PATH`.
-
-## Run / build (development)
+`walk` **requires an application manifest** (for Common Controls v6) or it will
+crash on startup. The manifest and icon are compiled into the exe via a
+`.syso` resource file, which `go build` links automatically.
 
 ```powershell
-# Run directly
-go run .
+# 1. (Re)generate the icon — only needed if you change the icon design
+go run gen_ico.go                         # writes Icon.ico
 
-# Plain build (produces main.exe — no embedded icon, dev use only)
-go build ./...
+# 2. Embed the manifest + icon into a resource object (one-time, or after edits)
+$env:PATH += ";$(go env GOPATH)\bin"
+rsrc -manifest notes.manifest -ico Icon.ico -o rsrc.syso
 
-# Run tests
+# 3. Build a small, GUI-mode (no console window) executable
+go build -ldflags="-s -w -H=windowsgui" -o "Notes App.exe" .
+```
+
+- `-s -w` strips debug symbols/DWARF (smaller binary).
+- `-H=windowsgui` makes it a GUI app so no console window opens.
+
+Run the tests with:
+
+```powershell
 go test ./...
 ```
 
-> Note: `generate_icon.go` is a standalone helper to regenerate `Icon.png`. It
-> has a `//go:build ignore` tag so it doesn't collide with the app's `main`.
-> Run it explicitly with `go run generate_icon.go` if you need to rebuild the icon.
-
-## Packaging (installable Windows app)
-
-A plain `go build` produces an `.exe` with **no embedded icon and no app
-identity**, which is why it doesn't look or behave like an installed app. To get
-a proper installable/pinnable executable, package it with the `fyne` tool, which
-reads metadata from `FyneApp.toml` and embeds the icon.
-
-1. **App metadata** lives in [`FyneApp.toml`](FyneApp.toml):
-
-   ```toml
-   [Details]
-     Icon = "Icon.png"
-     Name = "Notes App"
-     ID = "com.podtech.notesapp"   # reverse-DNS App ID — required by Windows
-     Version = "1.0.0"
-     Build = 1
-   ```
-
-   The App `ID` must be a non-empty reverse-DNS string; an empty ID is why the
-   app couldn't be installed/registered properly before.
-
-2. **Package** (embeds the icon into the exe):
-
-   ```powershell
-   $env:PATH += ";$(go env GOPATH)\bin"
-   fyne package -os windows
-   ```
-
-   This produces **`Notes App.exe`** with the icon baked in. (The `--release`
-   flag, which adds version-string resources, currently fails on a cgo flag in
-   this toolchain and isn't needed for the icon or for pinning — skip it.)
-
 ## Install on Windows + pin to taskbar
 
-These are the exact steps used to install the app for the current user:
-
-1. Copy the packaged exe to a stable per-user Programs folder:
+1. Copy the exe (and icon) to a stable per-user Programs folder:
 
    ```powershell
    $destDir = Join-Path $env:LOCALAPPDATA "Programs\Notes App"
    New-Item -ItemType Directory -Force -Path $destDir | Out-Null
-   Copy-Item "Notes App.exe" -Destination $destDir -Force
+   Copy-Item "Notes App.exe","Icon.ico" -Destination $destDir -Force
    ```
 
 2. Create a Start Menu shortcut (makes it searchable and pinnable):
@@ -102,14 +78,10 @@ These are the exact steps used to install the app for the current user:
    ```
 
 3. **Pin to taskbar (manual final step):** press the Windows key, type
-   **"Notes App"**, right-click the result → **Pin to taskbar** (or **Pin to
-   Start**). Alternatively, launch the app, then right-click its taskbar button
-   → **Pin to taskbar**.
+   **"Notes App"**, right-click the result → **Pin to taskbar**.
 
-   > Windows does **not** allow apps/scripts to pin themselves to the taskbar
-   > (Microsoft removed that capability for security). The pin itself must be
-   > done by you through the right-click menu — everything up to that point is
-   > automated above.
+   > Windows does not allow apps/scripts to pin themselves to the taskbar, so
+   > this last click is done by you. Everything before it is automated above.
 
 ### Uninstall
 
@@ -118,15 +90,14 @@ Remove-Item -Recurse -Force "$env:LOCALAPPDATA\Programs\Notes App"
 Remove-Item "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Notes App.lnk"
 ```
 
-Then unpin the taskbar/Start tile via right-click → Unpin.
-
 ## Project layout
 
-| Path                     | Purpose                                                        |
-| ------------------------ | -------------------------------------------------------------- |
-| `main.go`                | App entry point, UI, and note load/save helpers                |
-| `main_test.go`           | Unit tests for `readNote` and the save-time tab-rename helper  |
-| `FyneApp.toml`           | App metadata (name, ID, version, icon) read by `fyne package`  |
-| `fyne_metadata_init.go`  | Generated by `fyne package` from `FyneApp.toml` — do not edit  |
-| `generate_icon.go`       | Standalone script to regenerate `Icon.png` (`//go:build ignore`) |
-| `Icon.png`               | App icon                                                       |
+| Path              | Purpose                                                         |
+| ----------------- | --------------------------------------------------------------- |
+| `main.go`         | UI: window, menu, toolbar, tabs, file open/save handlers        |
+| `notes.go`        | Pure file helpers (`readNote`, `writeNote`, `toCRLF`)           |
+| `main_test.go`    | Unit tests for the file helpers                                 |
+| `notes.manifest`  | Win32 manifest (Common Controls v6 + DPI awareness) — required  |
+| `gen_ico.go`      | Standalone generator for `Icon.ico` (`//go:build ignore`)       |
+| `Icon.ico`        | App icon                                                        |
+| `rsrc.syso`       | Compiled resource (manifest + icon) linked into the exe         |

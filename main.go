@@ -1,213 +1,205 @@
 package main
 
 import (
-	"io"
+	"log"
 	"os"
 	"path/filepath"
 
-	"fyne.io/fyne/v2"
-	"fyne.io/fyne/v2/app"
-	"fyne.io/fyne/v2/container"
-	"fyne.io/fyne/v2/dialog"
-	"fyne.io/fyne/v2/driver/desktop"
-	"fyne.io/fyne/v2/storage"
-	"fyne.io/fyne/v2/theme"
-	"fyne.io/fyne/v2/widget"
-	"github.com/ncruces/zenity"
+	"github.com/lxn/walk"
+	. "github.com/lxn/walk/declarative"
+	"github.com/lxn/win"
 )
 
-type noteData struct {
-	uri   fyne.URI
-	entry *widget.Entry
-	tab   *container.TabItem
+// note holds the state for one open tab.
+type note struct {
+	page *walk.TabPage
+	edit *walk.TextEdit
+	path string // file on disk, empty if never saved
 }
 
-// readNote loads a file from disk, returning a tab title (the base file name)
-// and the file's contents.
-func readNote(path string) (title, content string, err error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return "", "", err
-	}
-	return filepath.Base(path), string(data), nil
-}
-
-// applySavedURI records the destination a note was saved to and retitles the
-// note's own tab. It deliberately uses the note's stored tab rather than the
-// currently selected tab, so saving still targets the right tab even if the
-// user switched tabs while a save dialog was open.
-func applySavedURI(n *noteData, uri fyne.URI) {
-	n.uri = uri
-	n.tab.Text = uri.Name()
-}
+var (
+	mw        *walk.MainWindow
+	tabWidget *walk.TabWidget
+	notes     = map[*walk.TabPage]*note{}
+)
 
 func main() {
-	myApp := app.New()
-
-	// Optionally load app icon from the generated Icon.png
-	if icon, err := fyne.LoadResourceFromPath("Icon.png"); err == nil {
-		myApp.SetIcon(icon)
+	if err := buildUI(); err != nil {
+		log.Fatal(err)
 	}
 
-	myWindow := myApp.NewWindow("Notes App")
-
-	tabs := container.NewDocTabs()
-	tabData := make(map[*container.TabItem]*noteData)
-
-	// newNoteTab builds an editor tab and registers it in tabData.
-	newNoteTab := func(title, data string, uri fyne.URI) *container.TabItem {
-		entry := widget.NewMultiLineEntry()
-		entry.Wrapping = fyne.TextWrapWord
-		entry.SetPlaceHolder("Type your notes here...")
-		if data != "" {
-			entry.SetText(data)
-		}
-
-		tab := container.NewTabItem(title, container.NewPadded(entry))
-		tabData[tab] = &noteData{uri: uri, entry: entry, tab: tab}
-		return tab
+	// Start with one empty note.
+	if err := addNote("New Note", "", ""); err != nil {
+		log.Fatal(err)
 	}
 
-	// Used by the DocTabs "+" button.
-	tabs.CreateTab = func() *container.TabItem {
-		return newNoteTab("New Note", "", nil)
-	}
+	mw.Run()
+}
 
-	// Drop the backing data when a tab is closed so tabData doesn't grow
-	// unbounded and leak the entry behind every closed tab.
-	tabs.CloseIntercept = func(tab *container.TabItem) {
-		delete(tabData, tab)
-		tabs.Remove(tab)
-	}
-
-	getActiveData := func() *noteData {
-		selected := tabs.Selected()
-		if selected == nil {
-			return nil
-		}
-		return tabData[selected]
-	}
-
-	addNoteTab := func(title, data string, uri fyne.URI) {
-		tab := newNoteTab(title, data, uri)
-		tabs.Append(tab)
-		tabs.Select(tab)
-	}
-
-	// Add initial tab
-	addNoteTab("New Note", "", nil)
-
-	// Create Menu Items
-	openItem := fyne.NewMenuItem("Open", func() {
-		// Use the native OS file picker: unlike Fyne's built-in dialog it has
-		// a search box, so a file can be found by typing its name. The picker
-		// blocks, so run it off the UI goroutine and marshal results back with
-		// fyne.Do.
-		go func() {
-			path, err := zenity.SelectFile(
-				zenity.Title("Open Note"),
-				zenity.FileFilters{
-					{Name: "Text files", Patterns: []string{"*.txt", "*.md"}, CaseFold: true},
-					{Name: "All files", Patterns: []string{"*"}},
+func buildUI() error {
+	return MainWindow{
+		AssignTo: &mw,
+		Title:    "Notes App",
+		Icon:     appIcon(),
+		Size:     Size{Width: 800, Height: 600},
+		Layout:   VBox{MarginsZero: true},
+		MenuItems: []MenuItem{
+			Menu{
+				Text: "&File",
+				Items: []MenuItem{
+					Action{Text: "&New", Shortcut: Shortcut{Modifiers: walk.ModControl, Key: walk.KeyN}, OnTriggered: func() { _ = addNote("New Note", "", "") }},
+					Action{Text: "&Open...", Shortcut: Shortcut{Modifiers: walk.ModControl, Key: walk.KeyO}, OnTriggered: openNote},
+					Action{Text: "&Save", Shortcut: Shortcut{Modifiers: walk.ModControl, Key: walk.KeyS}, OnTriggered: saveNote},
+					Action{Text: "Save &As...", OnTriggered: saveNoteAs},
+					Separator{},
+					Action{Text: "&Close Tab", Shortcut: Shortcut{Modifiers: walk.ModControl, Key: walk.KeyW}, OnTriggered: closeActiveTab},
+					Action{Text: "E&xit", OnTriggered: func() { mw.Close() }},
 				},
-			)
-			if err == zenity.ErrCanceled || path == "" {
-				return
-			}
-			if err != nil {
-				fyne.Do(func() { dialog.ShowError(err, myWindow) })
-				return
-			}
+			},
+		},
+		ToolBar: ToolBar{
+			ButtonStyle: ToolBarButtonTextOnly,
+			Items: []MenuItem{
+				Action{Text: "New", OnTriggered: func() { _ = addNote("New Note", "", "") }},
+				Action{Text: "Open", OnTriggered: openNote},
+				Action{Text: "Save", OnTriggered: saveNote},
+			},
+		},
+		Children: []Widget{
+			TabWidget{AssignTo: &tabWidget},
+		},
+	}.Create()
+}
 
-			title, content, err := readNote(path)
-			if err != nil {
-				fyne.Do(func() { dialog.ShowError(err, myWindow) })
-				return
-			}
-
-			uri := storage.NewFileURI(path)
-			fyne.Do(func() { addNoteTab(title, content, uri) })
-		}()
-	})
-
-	// writeNote writes the note's text via writer and surfaces any error.
-	writeNote := func(active *noteData, writer io.WriteCloser) {
-		defer writer.Close()
-		if _, err := writer.Write([]byte(active.entry.Text)); err != nil {
-			dialog.ShowError(err, myWindow)
-		}
+// addNote creates a new tab with the given title and content, selects it, and
+// records it in the notes map.
+func addNote(title, content, path string) error {
+	page, err := walk.NewTabPage()
+	if err != nil {
+		return err
+	}
+	page.SetTitle(title)
+	if err := page.SetLayout(walk.NewVBoxLayout()); err != nil {
+		return err
 	}
 
-	// saveAs prompts for a destination, then writes and re-titles the tab.
-	saveAs := func(active *noteData) {
-		dialog.ShowFileSave(func(writer fyne.URIWriteCloser, err error) {
-			if err != nil {
-				dialog.ShowError(err, myWindow)
-				return
-			}
-			if writer == nil {
-				return
-			}
-			applySavedURI(active, writer.URI())
-			tabs.Refresh()
-			writeNote(active, writer)
-		}, myWindow)
+	edit, err := walk.NewTextEditWithStyle(page, win.WS_VSCROLL)
+	if err != nil {
+		return err
+	}
+	if err := edit.SetText(toCRLF(content)); err != nil {
+		return err
 	}
 
-	saveAction := func() {
-		active := getActiveData()
-		if active == nil {
-			return
-		}
-		if active.uri == nil {
-			saveAs(active)
-			return
-		}
+	notes[page] = &note{page: page, edit: edit, path: path}
 
-		writer, err := storage.Writer(active.uri)
-		if err != nil {
-			dialog.ShowError(err, myWindow)
-			return
-		}
-		writeNote(active, writer)
+	if err := tabWidget.Pages().Add(page); err != nil {
+		return err
+	}
+	return tabWidget.SetCurrentIndex(tabWidget.Pages().Len() - 1)
+}
+
+// activeNote returns the note backing the currently selected tab, or nil.
+func activeNote() *note {
+	idx := tabWidget.CurrentIndex()
+	if idx < 0 || idx >= tabWidget.Pages().Len() {
+		return nil
+	}
+	return notes[tabWidget.Pages().At(idx)]
+}
+
+func openNote() {
+	dlg := &walk.FileDialog{
+		Title:  "Open Note",
+		Filter: "Text Files (*.txt;*.md)|*.txt;*.md|All Files (*.*)|*.*",
+	}
+	ok, err := dlg.ShowOpen(mw)
+	if err != nil {
+		showError(err)
+		return
+	}
+	if !ok { // user cancelled
+		return
 	}
 
-	saveItem := fyne.NewMenuItem("Save", saveAction)
+	content, err := readNote(dlg.FilePath)
+	if err != nil {
+		showError(err)
+		return
+	}
+	_ = addNote(filepath.Base(dlg.FilePath), content, dlg.FilePath)
+}
 
-	saveAsItem := fyne.NewMenuItem("Save As", func() {
-		if active := getActiveData(); active != nil {
-			saveAs(active)
-		}
-	})
+func saveNote() {
+	n := activeNote()
+	if n == nil {
+		return
+	}
+	if n.path == "" {
+		saveNoteAs()
+		return
+	}
+	if err := writeNote(n.path, n.edit.Text()); err != nil {
+		showError(err)
+	}
+}
 
-	// Create a modern toolbar
-	toolbar := widget.NewToolbar(
-		widget.NewToolbarAction(theme.DocumentCreateIcon(), func() {
-			addNoteTab("New Note", "", nil)
-		}),
-		widget.NewToolbarAction(theme.FolderOpenIcon(), func() {
-			openItem.Action()
-		}),
-		widget.NewToolbarAction(theme.DocumentSaveIcon(), func() {
-			saveAction()
-		}),
-	)
+func saveNoteAs() {
+	n := activeNote()
+	if n == nil {
+		return
+	}
+	dlg := &walk.FileDialog{
+		Title:  "Save Note As",
+		Filter: "Text Files (*.txt)|*.txt|All Files (*.*)|*.*",
+	}
+	ok, err := dlg.ShowSave(mw)
+	if err != nil {
+		showError(err)
+		return
+	}
+	if !ok {
+		return
+	}
 
-	fileMenu := fyne.NewMenu("File", openItem, saveItem, saveAsItem)
-	mainMenu := fyne.NewMainMenu(fileMenu)
-	myWindow.SetMainMenu(mainMenu)
+	path := dlg.FilePath
+	if filepath.Ext(path) == "" {
+		path += ".txt"
+	}
+	if err := writeNote(path, n.edit.Text()); err != nil {
+		showError(err)
+		return
+	}
+	n.path = path
+	n.page.SetTitle(filepath.Base(path))
+}
 
-	ctrlS := &desktop.CustomShortcut{KeyName: fyne.KeyS, Modifier: fyne.KeyModifierShortcutDefault}
-	myWindow.Canvas().AddShortcut(ctrlS, func(shortcut fyne.Shortcut) { saveAction() })
+// closeActiveTab removes the selected tab and drops its backing note so the
+// notes map doesn't retain closed tabs.
+func closeActiveTab() {
+	n := activeNote()
+	if n == nil {
+		return
+	}
+	tabWidget.Pages().Remove(n.page)
+	delete(notes, n.page)
+	n.page.Dispose()
+}
 
-	// Put toolbar at the top and tabs filling the rest of the window.
-	topBar := container.NewVBox(toolbar, widget.NewSeparator())
+func showError(err error) {
+	walk.MsgBox(mw, "Error", err.Error(), walk.MsgBoxIconError)
+}
 
-	// The tab bar spans the full width (flush under the separator); the editor
-	// inside each tab is already padded in newNoteTab, so no extra wrapper here
-	// — wrapping the whole DocTabs would inset the tab bar and double-pad text.
-	content := container.NewBorder(topBar, nil, nil, nil, tabs)
-	myWindow.SetContent(content)
-	myWindow.Resize(fyne.NewSize(800, 600))
-	myWindow.ShowAndRun()
+// appIcon loads Icon.ico next to the executable, if present. A missing icon is
+// not fatal — the window simply uses the default.
+func appIcon() *walk.Icon {
+	exe, err := os.Executable()
+	if err != nil {
+		return nil
+	}
+	icon, err := walk.NewIconFromFile(filepath.Join(filepath.Dir(exe), "Icon.ico"))
+	if err != nil {
+		return nil
+	}
+	return icon
 }

@@ -4,80 +4,81 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-
-	"fyne.io/fyne/v2/container"
-	"fyne.io/fyne/v2/storage"
-	"fyne.io/fyne/v2/widget"
 )
 
 func TestReadNote(t *testing.T) {
 	dir := t.TempDir()
 
-	t.Run("returns base name and contents", func(t *testing.T) {
-		path := filepath.Join(dir, "todo.txt")
-		want := "line one\nline two\n"
-		if err := os.WriteFile(path, []byte(want), 0o600); err != nil {
+	t.Run("normalizes line endings to CRLF", func(t *testing.T) {
+		path := filepath.Join(dir, "lf.txt")
+		if err := os.WriteFile(path, []byte("line one\nline two\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 
-		title, content, err := readNote(path)
+		got, err := readNote(path)
 		if err != nil {
 			t.Fatalf("readNote: %v", err)
 		}
-		if title != "todo.txt" {
-			t.Errorf("title = %q, want %q", title, "todo.txt")
-		}
-		if content != want {
-			t.Errorf("content = %q, want %q", content, want)
+		want := "line one\r\nline two\r\n"
+		if got != want {
+			t.Errorf("content = %q, want %q", got, want)
 		}
 	})
 
-	t.Run("empty file yields empty content", func(t *testing.T) {
-		path := filepath.Join(dir, "empty.txt")
-		if err := os.WriteFile(path, nil, 0o600); err != nil {
+	t.Run("does not double-convert existing CRLF", func(t *testing.T) {
+		path := filepath.Join(dir, "crlf.txt")
+		if err := os.WriteFile(path, []byte("a\r\nb"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 
-		_, content, err := readNote(path)
+		got, err := readNote(path)
 		if err != nil {
 			t.Fatalf("readNote: %v", err)
 		}
-		if content != "" {
-			t.Errorf("content = %q, want empty", content)
+		if want := "a\r\nb"; got != want {
+			t.Errorf("content = %q, want %q", got, want)
 		}
 	})
 
 	t.Run("missing file returns error", func(t *testing.T) {
-		if _, _, err := readNote(filepath.Join(dir, "nope.txt")); err == nil {
+		if _, err := readNote(filepath.Join(dir, "nope.txt")); err == nil {
 			t.Error("expected an error for a missing file, got nil")
 		}
 	})
 }
 
-// TestApplySavedURI guards the save-time tab-rename bug: a save must retitle the
-// note's own tab, not whichever tab happens to be selected when the (async) save
-// dialog returns.
-func TestApplySavedURI(t *testing.T) {
-	makeNote := func(title string) *noteData {
-		entry := widget.NewMultiLineEntry()
-		tab := container.NewTabItem(title, entry)
-		return &noteData{entry: entry, tab: tab}
+func TestWriteNoteRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "note.txt")
+
+	// Write long content, then shorter content, to confirm the file is
+	// truncated (no stale bytes from the longer write left behind).
+	if err := writeNote(path, "a long first version of the note"); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeNote(path, "short"); err != nil {
+		t.Fatal(err)
 	}
 
-	first := makeNote("New Note")
-	second := makeNote("Other Note")
-
-	// Simulate the user having switched focus to the second note while the
-	// save dialog for the first note was still open.
-	applySavedURI(first, storage.NewFileURI(filepath.Join(t.TempDir(), "report.txt")))
-
-	if first.tab.Text != "report.txt" {
-		t.Errorf("saved note's tab = %q, want %q", first.tab.Text, "report.txt")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if second.tab.Text != "Other Note" {
-		t.Errorf("unrelated tab was renamed to %q, want %q", second.tab.Text, "Other Note")
+	if got := string(data); got != "short" {
+		t.Errorf("file = %q, want %q", got, "short")
 	}
-	if first.uri == nil || first.uri.Name() != "report.txt" {
-		t.Errorf("note uri not recorded: %v", first.uri)
+}
+
+func TestToCRLF(t *testing.T) {
+	cases := map[string]string{
+		"a\nb":     "a\r\nb",
+		"a\r\nb":   "a\r\nb",
+		"a\nb\nc":  "a\r\nb\r\nc",
+		"no break": "no break",
+		"":         "",
+	}
+	for in, want := range cases {
+		if got := toCRLF(in); got != want {
+			t.Errorf("toCRLF(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
