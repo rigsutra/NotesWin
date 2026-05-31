@@ -2,6 +2,8 @@ package main
 
 import (
 	"io"
+	"os"
+	"path/filepath"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/app"
@@ -11,11 +13,32 @@ import (
 	"fyne.io/fyne/v2/storage"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
+	"github.com/ncruces/zenity"
 )
 
 type noteData struct {
 	uri   fyne.URI
 	entry *widget.Entry
+	tab   *container.TabItem
+}
+
+// readNote loads a file from disk, returning a tab title (the base file name)
+// and the file's contents.
+func readNote(path string) (title, content string, err error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", "", err
+	}
+	return filepath.Base(path), string(data), nil
+}
+
+// applySavedURI records the destination a note was saved to and retitles the
+// note's own tab. It deliberately uses the note's stored tab rather than the
+// currently selected tab, so saving still targets the right tab even if the
+// user switched tabs while a save dialog was open.
+func applySavedURI(n *noteData, uri fyne.URI) {
+	n.uri = uri
+	n.tab.Text = uri.Name()
 }
 
 func main() {
@@ -31,12 +54,30 @@ func main() {
 	tabs := container.NewDocTabs()
 	tabData := make(map[*container.TabItem]*noteData)
 
-	tabs.CreateTab = func() *container.TabItem {
+	// newNoteTab builds an editor tab and registers it in tabData.
+	newNoteTab := func(title, data string, uri fyne.URI) *container.TabItem {
 		entry := widget.NewMultiLineEntry()
-		entry.SetMinRowsVisible(20)
-		tab := container.NewTabItem("", entry)
-		tabData[tab] = &noteData{uri: nil, entry: entry}
+		entry.Wrapping = fyne.TextWrapWord
+		entry.SetPlaceHolder("Type your notes here...")
+		if data != "" {
+			entry.SetText(data)
+		}
+
+		tab := container.NewTabItem(title, container.NewPadded(entry))
+		tabData[tab] = &noteData{uri: uri, entry: entry, tab: tab}
 		return tab
+	}
+
+	// Used by the DocTabs "+" button.
+	tabs.CreateTab = func() *container.TabItem {
+		return newNoteTab("New Note", "", nil)
+	}
+
+	// Drop the backing data when a tab is closed so tabData doesn't grow
+	// unbounded and leak the entry behind every closed tab.
+	tabs.CloseIntercept = func(tab *container.TabItem) {
+		delete(tabData, tab)
+		tabs.Remove(tab)
 	}
 
 	getActiveData := func() *noteData {
@@ -47,12 +88,8 @@ func main() {
 		return tabData[selected]
 	}
 
-	addNoteTab := func(title string, data string, uri fyne.URI) {
-		entry := widget.NewMultiLineEntry()
-		entry.SetText(data)
-		entry.SetMinRowsVisible(20)
-		tab := container.NewTabItem(title, entry)
-		tabData[tab] = &noteData{uri: uri, entry: entry}
+	addNoteTab := func(title, data string, uri fyne.URI) {
+		tab := newNoteTab(title, data, uri)
 		tabs.Append(tab)
 		tabs.Select(tab)
 	}
@@ -62,73 +99,47 @@ func main() {
 
 	// Create Menu Items
 	openItem := fyne.NewMenuItem("Open", func() {
-		dialog.ShowFileOpen(func(reader fyne.URIReadCloser, err error) {
+		// Use the native OS file picker: unlike Fyne's built-in dialog it has
+		// a search box, so a file can be found by typing its name. The picker
+		// blocks, so run it off the UI goroutine and marshal results back with
+		// fyne.Do.
+		go func() {
+			path, err := zenity.SelectFile(
+				zenity.Title("Open Note"),
+				zenity.FileFilters{
+					{Name: "Text files", Patterns: []string{"*.txt", "*.md"}, CaseFold: true},
+					{Name: "All files", Patterns: []string{"*"}},
+				},
+			)
+			if err == zenity.ErrCanceled || path == "" {
+				return
+			}
 			if err != nil {
-				dialog.ShowError(err, myWindow)
+				fyne.Do(func() { dialog.ShowError(err, myWindow) })
 				return
 			}
-			if reader == nil {
-				return
-			}
-			defer reader.Close()
 
-			data, err := io.ReadAll(reader)
+			title, content, err := readNote(path)
 			if err != nil {
-				dialog.ShowError(err, myWindow)
+				fyne.Do(func() { dialog.ShowError(err, myWindow) })
 				return
 			}
-			addNoteTab(reader.URI().Name(), string(data), reader.URI())
-		}, myWindow)
+
+			uri := storage.NewFileURI(path)
+			fyne.Do(func() { addNoteTab(title, content, uri) })
+		}()
 	})
 
-	saveAction := func() {
-		active := getActiveData()
-		if active == nil {
-			return
-		}
-		if active.uri == nil {
-			dialog.ShowFileSave(func(writer fyne.URIWriteCloser, err error) {
-				if err != nil {
-					dialog.ShowError(err, myWindow)
-					return
-				}
-				if writer == nil {
-					return
-				}
-				defer writer.Close()
-
-				active.uri = writer.URI()
-				tabs.Selected().Text = active.uri.Name()
-				tabs.Refresh()
-
-				_, err = writer.Write([]byte(active.entry.Text))
-				if err != nil {
-					dialog.ShowError(err, myWindow)
-				}
-			}, myWindow)
-			return
-		}
-
-		writer, err := storage.Writer(active.uri)
-		if err != nil {
-			dialog.ShowError(err, myWindow)
-			return
-		}
+	// writeNote writes the note's text via writer and surfaces any error.
+	writeNote := func(active *noteData, writer io.WriteCloser) {
 		defer writer.Close()
-
-		_, err = writer.Write([]byte(active.entry.Text))
-		if err != nil {
+		if _, err := writer.Write([]byte(active.entry.Text)); err != nil {
 			dialog.ShowError(err, myWindow)
 		}
 	}
 
-	saveItem := fyne.NewMenuItem("Save", saveAction)
-
-	saveAsItem := fyne.NewMenuItem("Save As", func() {
-		active := getActiveData()
-		if active == nil {
-			return
-		}
+	// saveAs prompts for a destination, then writes and re-titles the tab.
+	saveAs := func(active *noteData) {
 		dialog.ShowFileSave(func(writer fyne.URIWriteCloser, err error) {
 			if err != nil {
 				dialog.ShowError(err, myWindow)
@@ -137,17 +148,36 @@ func main() {
 			if writer == nil {
 				return
 			}
-			defer writer.Close()
-
-			active.uri = writer.URI()
-			tabs.Selected().Text = active.uri.Name()
+			applySavedURI(active, writer.URI())
 			tabs.Refresh()
-
-			_, err = writer.Write([]byte(active.entry.Text))
-			if err != nil {
-				dialog.ShowError(err, myWindow)
-			}
+			writeNote(active, writer)
 		}, myWindow)
+	}
+
+	saveAction := func() {
+		active := getActiveData()
+		if active == nil {
+			return
+		}
+		if active.uri == nil {
+			saveAs(active)
+			return
+		}
+
+		writer, err := storage.Writer(active.uri)
+		if err != nil {
+			dialog.ShowError(err, myWindow)
+			return
+		}
+		writeNote(active, writer)
+	}
+
+	saveItem := fyne.NewMenuItem("Save", saveAction)
+
+	saveAsItem := fyne.NewMenuItem("Save As", func() {
+		if active := getActiveData(); active != nil {
+			saveAs(active)
+		}
 	})
 
 	// Create a modern toolbar
@@ -170,8 +200,13 @@ func main() {
 	ctrlS := &desktop.CustomShortcut{KeyName: fyne.KeyS, Modifier: fyne.KeyModifierShortcutDefault}
 	myWindow.Canvas().AddShortcut(ctrlS, func(shortcut fyne.Shortcut) { saveAction() })
 
-	// Put toolbar at the top and tabs filling the rest of the window
-	content := container.NewBorder(toolbar, nil, nil, nil, tabs)
+	// Put toolbar at the top and tabs filling the rest of the window.
+	topBar := container.NewVBox(toolbar, widget.NewSeparator())
+
+	// The tab bar spans the full width (flush under the separator); the editor
+	// inside each tab is already padded in newNoteTab, so no extra wrapper here
+	// — wrapping the whole DocTabs would inset the tab bar and double-pad text.
+	content := container.NewBorder(topBar, nil, nil, nil, tabs)
 	myWindow.SetContent(content)
 	myWindow.Resize(fyne.NewSize(800, 600))
 	myWindow.ShowAndRun()
